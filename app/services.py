@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 
 from .auth import require_permission
@@ -51,29 +51,31 @@ def build_financial_series(
     account = get_account_for_session(store, session, account_id)
     transactions = store.list_transactions(account.id)
 
-    # TODO EXAMEN 2 — INVARIANTES DE LA SERIE FINANCIERA
-    # La implementación actual tiene tres defectos intencionales:
-    #   - ignora movimientos activos anteriores al período;
-    #   - incluye movimientos inactivos;
-    #   - omite los días sin movimientos.
-    # El último balance debe coincidir con:
-    # openingBalance + suma de net del período.
+    # Una sola pasada: los movimientos inactivos se descartan, los anteriores
+    # a from_date ajustan el saldo inicial, los del período (ambos extremos
+    # incluidos) se agrupan por día y los posteriores a to_date se ignoran.
     opening_balance = account.opening_balance
     by_day: dict[date, dict[str, Decimal]] = defaultdict(
         lambda: {"income": Decimal("0.00"), "expense": Decimal("0.00")}
     )
 
     for transaction in transactions:
-        if from_date <= transaction.transaction_date <= to_date:
+        if not transaction.is_active or transaction.transaction_date > to_date:
+            continue
+
+        is_income = transaction.transaction_type == "INCOME"
+        if transaction.transaction_date < from_date:
+            opening_balance += transaction.amount if is_income else -transaction.amount
+        else:
             bucket = by_day[transaction.transaction_date]
-            if transaction.transaction_type == "INCOME":
-                bucket["income"] += transaction.amount
-            else:
-                bucket["expense"] += transaction.amount
+            bucket["income" if is_income else "expense"] += transaction.amount
 
     balance = opening_balance
     points: list[FinancialPoint] = []
-    for current_date in sorted(by_day):
+    # Se recorre el calendario y no las llaves de by_day, así un día sin
+    # movimientos aparece en ceros y conserva el saldo del día anterior.
+    for offset in range((to_date - from_date).days + 1):
+        current_date = from_date + timedelta(days=offset)
         income = by_day[current_date]["income"]
         expense = by_day[current_date]["expense"]
         net = income - expense
