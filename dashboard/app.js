@@ -68,9 +68,22 @@ const CREATE_TRANSACTION = `
   }
 `;
 
-async function graphql(query, variables = {}) {
+// Cada consulta de la serie recibe un número. Solo la más reciente puede
+// modificar la pantalla, y la anterior se cancela con AbortController.
+let seriesSequence = 0;
+let seriesController = null;
+let accountsSequence = 0;
+
+function cancelPendingSeries() {
+  seriesSequence += 1;
+  seriesController?.abort();
+  seriesController = null;
+}
+
+async function graphql(query, variables = {}, { signal } = {}) {
   const response = await fetch("/graphql", {
     method: "POST",
+    signal,
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${elements.token.value}`,
@@ -97,10 +110,15 @@ function formatMoney(value) {
 }
 
 async function loadAccounts() {
+  // Al cambiar de sesión, nada de la sesión anterior debe volver a pintarse.
+  cancelPendingSeries();
+  const sequence = ++accountsSequence;
   setStatus("Cargando cuentas…");
   elements.account.innerHTML = "";
+  clearDashboard();
   try {
     const data = await graphql(ACCOUNTS_QUERY);
+    if (sequence !== accountsSequence) return;
     for (const account of data.accounts) {
       const option = document.createElement("option");
       option.value = account.id;
@@ -113,6 +131,7 @@ async function loadAccounts() {
     }
     await loadSeries();
   } catch (error) {
+    if (sequence !== accountsSequence) return;
     setStatus(error.message, true);
     clearDashboard();
   }
@@ -120,6 +139,10 @@ async function loadAccounts() {
 
 async function loadSeries() {
   if (!elements.account.value) return;
+  cancelPendingSeries();
+  const sequence = seriesSequence;
+  seriesController = new AbortController();
+
   const requestedAccount = elements.account.value;
   const requestedFrom = elements.fromDate.value;
   const requestedTo = elements.toDate.value;
@@ -127,20 +150,23 @@ async function loadSeries() {
 
   setStatus(`Consultando ${requestedFrom} a ${requestedTo}…`);
   try {
-    const data = await graphql(SERIES_QUERY, {
-      accountId: requestedAccount,
-      fromDate: requestedFrom,
-      toDate: requestedTo,
-      delayMs,
-    });
+    const data = await graphql(
+      SERIES_QUERY,
+      {
+        accountId: requestedAccount,
+        fromDate: requestedFrom,
+        toDate: requestedTo,
+        delayMs,
+      },
+      { signal: seriesController.signal },
+    );
+    if (sequence !== seriesSequence) return;
 
-    // TODO EXAMEN 4 — RESPUESTAS FUERA DE ORDEN
-    // Si una petición lenta termina después que otra más reciente, este código
-    // pinta datos obsoletos. Implementa una estrategia y explica en README.md
-    // por qué elegiste AbortController, un número de secuencia u otra opción.
     renderSeries(data.accountFinancialSeries);
     setStatus(`Actualizado: ${data.accountFinancialSeries.accountName}.`);
   } catch (error) {
+    // Una petición reemplazada (incluido su AbortError) no es un error visible.
+    if (sequence !== seriesSequence) return;
     setStatus(error.message, true);
     clearDashboard();
   }
@@ -156,6 +182,7 @@ function clearDashboard() {
     element.textContent = "$0.00";
     element.classList.remove("negative");
   }
+  elements.periodLabel.textContent = "";
   elements.chart.innerHTML = "";
   elements.points.innerHTML = "";
 }
